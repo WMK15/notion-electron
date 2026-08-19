@@ -50,6 +50,7 @@ class TabsService implements TabReader, TabCommands {
 	private pinnedMap: Record<string, boolean> = {};
 	private iconMap: Record<string, string> = {};
 	private titlesMap: Record<string, string> = {};
+	private meetingNotesAvailableMap: Record<string, boolean> = {};
 	private titleBarView: WebContentsView;
 	private window: BaseWindow;
 	private currentTabId: string | null = null;
@@ -164,6 +165,11 @@ class TabsService implements TabReader, TabCommands {
 				sidebarContinueToTitlebar: this.options.getOption('tabs-continue-sidebar'),
 			};
 			event.sender.send('global-options', options);
+		});
+
+		ipcMain.on('meeting-notes-availability', (event, available: boolean) => {
+			const tabId = this.tabOrder.find((id) => this.tabViews[id]?.webContents === event.sender);
+			if (tabId) this.meetingNotesAvailableMap[tabId] = available;
 		});
 
 		ipcMain.on('show-offline-screen', (event, { isLocal }: { isLocal: boolean }) => {
@@ -352,6 +358,10 @@ class TabsService implements TabReader, TabCommands {
 			this.saveTabs();
 		});
 
+		view.webContents.on('did-start-navigation', () => {
+			this.meetingNotesAvailableMap[tabId] = false;
+		});
+
 		view.webContents.on('page-favicon-updated', (_event, favicons) => {
 			const iconUrl = selectFavicon(this.tabApp[tabId] ?? 'notes', favicons);
 			if (!iconUrl) return;
@@ -381,6 +391,7 @@ class TabsService implements TabReader, TabCommands {
 
 		this.tabViews[tabId] = view;
 		this.pinnedMap[tabId] = isPinned;
+		this.meetingNotesAvailableMap[tabId] = false;
 		this.tabApp[tabId] = app ?? getAppFromUrl(url ?? HOME_PAGE);
 		this.tabOrder.push(tabId);
 	}
@@ -395,6 +406,7 @@ class TabsService implements TabReader, TabCommands {
 		delete this.titlesMap[tabId];
 		delete this.pinnedMap[tabId];
 		delete this.tabApp[tabId];
+		delete this.meetingNotesAvailableMap[tabId];
 		this.tabOrder = this.tabOrder.filter((id) => id !== tabId);
 	}
 
@@ -534,6 +546,89 @@ class TabsService implements TabReader, TabCommands {
 
 	public requestTab(options: TabRequestOptions): void {
 		this.openTab(options);
+	}
+
+	public hasMeetingNotesAvailable(): boolean {
+		return Object.values(this.meetingNotesAvailableMap).some(Boolean);
+	}
+
+	public async openMeetingNotes(): Promise<boolean> {
+		const tabId = this.tabOrder.find((id) => this.tabApp[id] === 'notes' && this.meetingNotesAvailableMap[id]);
+		if (!tabId) return false;
+		this.selectTab(tabId);
+		const view = this.tabViews[tabId];
+		if (!view) return false;
+
+		const result = await view.webContents.executeJavaScript(
+			`(async () => {
+				const normalize = (value) => value?.trim().toLocaleLowerCase() ?? '';
+				const isVisible = (element) => {
+					const style = window.getComputedStyle(element);
+					return style.display !== 'none' && style.visibility !== 'hidden' && element.getBoundingClientRect().height > 0;
+				};
+				const find = (labels, fromEnd = false) => {
+					const elements = Array.from(document.querySelectorAll('button, a, [role="button"], [aria-label], [data-testid]'));
+					if (fromEnd) elements.reverse();
+					return elements.find((element) => {
+					if (!isVisible(element)) return false;
+					const values = [element.textContent, element.getAttribute('aria-label'), element.getAttribute('data-testid')].map(normalize);
+					return labels.some((label) => values.includes(label));
+					});
+				};
+				const click = async (labels, timeout = 5000) => {
+					const started = Date.now();
+					while (Date.now() - started < timeout) {
+					const element = find(labels, labels.includes('new'));
+						if (element) {
+							element.click();
+							return true;
+						}
+						await new Promise((resolve) => setTimeout(resolve, 100));
+					}
+					return false;
+				};
+				if (await click(['meetings'])) {
+					if (!await click(['new'])) return 'new-not-found';
+					if (!await click(['ai meeting note', 'ai meeting notes', 'new meeting note', 'meeting note'])) return 'meeting-note-not-found';
+					return 'opened';
+				}
+				if (!await click(['new page', 'new'])) return 'meetings-not-found';
+				const started = Date.now();
+				while (Date.now() - started < 5000) {
+					const editor = document.querySelector('[contenteditable="true"]');
+					if (editor && isVisible(editor)) {
+						editor.focus();
+						return 'editor-ready';
+					}
+					await new Promise((resolve) => setTimeout(resolve, 100));
+				}
+				return 'editor-not-found';
+			})()`,
+			true,
+		);
+		if (result === 'editor-ready') {
+			await [...'/meet'].reduce(
+				(chain, key) => chain.then(() => sendKey({ keyCode: key }, 20, view)),
+				Promise.resolve(),
+			);
+			await sendKey({ keyCode: 'ENTER' }, 50, view);
+			const menuItemClicked = await view.webContents.executeJavaScript(
+				`(() => {
+					const normalize = (value) => value?.trim().toLocaleLowerCase() ?? '';
+					const labels = ['ai meeting note', 'ai meeting notes', 'meeting note'];
+					const element = Array.from(document.querySelectorAll('button, [role="button"], [aria-label], [data-testid]')).find((candidate) => {
+						const values = [candidate.textContent, candidate.getAttribute('aria-label'), candidate.getAttribute('data-testid')].map(normalize);
+						return values.some((value) => labels.includes(value));
+					});
+					if (!element) return false;
+					element.click();
+					return true;
+				})()`,
+				true,
+			);
+			return Boolean(menuItemClicked);
+		}
+		return result === 'opened';
 	}
 
 	private getTabsJSON(): Record<string, string> {

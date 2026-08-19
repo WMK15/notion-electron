@@ -93,6 +93,48 @@ function getCurrentApp() {
 	};
 }
 
+function sendMeetingNotesAvailability(): void {
+	if (getCurrentApp().isNotesApp) {
+		const visibleElements = Array.from(
+			document.querySelectorAll<HTMLElement>('button, a, [role="button"], [aria-label], [data-testid]'),
+		).filter((element) => {
+			const style = window.getComputedStyle(element);
+			return (
+				style.display !== 'none' && style.visibility !== 'hidden' && element.getBoundingClientRect().height > 0
+			);
+		});
+		const available = visibleElements.some((element) => {
+			const values = [
+				element.textContent,
+				element.getAttribute('aria-label'),
+				element.getAttribute('data-testid'),
+			]
+				.map((value) => value?.trim().toLocaleLowerCase() ?? '')
+				.filter(Boolean);
+			return values.some(
+				(value) =>
+					value === 'meetings' ||
+					value === 'meeting' ||
+					(value.includes('meeting') && value.length < 80) ||
+					value.includes('ai meeting note') ||
+					value.includes('meeting notes') ||
+					value.includes('transcribe meeting'),
+			);
+		});
+		ipcRenderer.send('meeting-notes-availability', available);
+	}
+}
+
+function observeMeetingNotesAvailability(): void {
+	sendMeetingNotesAvailability();
+	let timeout: number | null = null;
+	const observer = new MutationObserver(() => {
+		if (timeout !== null) window.clearTimeout(timeout);
+		timeout = window.setTimeout(sendMeetingNotesAvailability, 300);
+	});
+	observer.observe(document.body, { childList: true, subtree: true });
+}
+
 interface ReportSidebarOptions {
 	selector: string;
 	useMutationObserver?: boolean;
@@ -231,6 +273,7 @@ document.addEventListener('DOMContentLoaded', function () {
 			})
 			.catch(console.error);
 	}
+	observeMeetingNotesAvailability();
 
 	ipcRenderer.send('request-options');
 });

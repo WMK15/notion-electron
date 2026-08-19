@@ -15,6 +15,7 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --socket=pulseaudio
+  - --socket=pipewire
   - --share=network
   - --own-name=io.github.anechunaev.NotionElectron
   - --env=XCURSOR_PATH=/run/host/user-share/icons:/run/host/share/icons

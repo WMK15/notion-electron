@@ -1,4 +1,4 @@
-import { app, screen, BaseWindow, BrowserWindow, Menu } from 'electron';
+import { app, dialog, screen, session, BaseWindow, BrowserWindow, Menu } from 'electron';
 import Store from 'electron-store';
 import EventEmitter from 'node:events';
 import type { Message } from 'd-bus-message-protocol';
@@ -13,6 +13,8 @@ import UpdateService from './services/update';
 import ChangelogService from './services/changelog';
 import NotificationService from './services/notifications';
 import ThemeService from './services/theme';
+import MeetingDetectionService from './services/meetingDetection';
+import MeetingAudioBridge from './services/meetingAudioBridge';
 import { createMonitorBus } from './lib/dbus';
 import { registerMainWindowLifecycle, registerOptionsWindowLifecycle } from './lib/windowLifecycle';
 import { resolveAsset, resolvePreload, loadRendererPage } from './lib/resources';
@@ -24,6 +26,20 @@ const store = new Store<StoreSchema>();
 const mainBus = new EventEmitter();
 const optionsService = new OptionsService(store, optionsConfig as OptionsConfig, mainBus);
 const themeService = new ThemeService(optionsService);
+
+function isNotionOrigin(url: string): boolean {
+	try {
+		const hostname = new URL(url).hostname;
+		return (
+			hostname === 'notion.com' ||
+			hostname.endsWith('.notion.com') ||
+			hostname === 'notion.so' ||
+			hostname.endsWith('.notion.so')
+		);
+	} catch {
+		return false;
+	}
+}
 
 if (!app.requestSingleInstanceLock()) {
 	app.quit();
@@ -55,6 +71,15 @@ if (!app.requestSingleInstanceLock()) {
 		})
 		.finally(() => {
 			Promise.all([themeProxyPromise, app.whenReady()]).then(([dBusColorScheme]) => {
+				session.defaultSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => {
+					return permission === 'media' && isNotionOrigin(requestingOrigin);
+				});
+				session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
+					callback(
+						(permission === 'media' || permission === 'display-capture') &&
+							isNotionOrigin(details.requestingUrl),
+					);
+				});
 				Menu.setApplicationMenu(null);
 				themeService.applyThemeSource();
 				const bgColor = themeService.resolveBackgroundColor(dBusColorScheme);
@@ -120,8 +145,68 @@ if (!app.requestSingleInstanceLock()) {
 					// TODO: convert to function
 					// eslint-disable-next-line @typescript-eslint/no-unused-vars
 					const contextMenuService = new ContextMenuService(mainWindow, tabService, mainBus);
+					const meetingAudioBridge = new MeetingAudioBridge();
+					const openMeetingNotes = async (): Promise<void> => {
+						const bridgeStarted = await meetingAudioBridge.start().then(
+							() => true,
+							() => false,
+						);
+						if (!bridgeStarted && mainWindow) {
+							await dialog.showMessageBox(mainWindow, {
+								type: 'warning',
+								title: 'System audio unavailable',
+								message: 'Notion will capture microphone audio only.',
+								detail: 'The PipeWire audio bridge could not be started. Check that PipeWire and its PulseAudio compatibility service are running.',
+								buttons: ['Continue'],
+								noLink: true,
+							});
+						}
+						const opened = await tabService.openMeetingNotes();
+						if (!opened && mainWindow) {
+							await dialog.showMessageBox(mainWindow, {
+								type: 'warning',
+								title: 'Meeting Notes unavailable',
+								message: 'Could not open a new AI Meeting Note.',
+								detail: 'Check that AI Meeting Notes is enabled for this Business or Enterprise workspace, then reload Notion.',
+								buttons: ['Continue'],
+								noLink: true,
+							});
+						}
+						if (mainWindow && opened) {
+							mainWindow.show();
+							mainWindow.focus();
+						}
+					};
+					const meetingDetectionService = new MeetingDetectionService({
+						onMeetingDetected: ({ name }) => {
+							if (!tabService.hasMeetingNotesAvailable()) return;
+							dialog
+								.showMessageBox(mainWindow!, {
+									type: 'info',
+									title: 'Meeting detected',
+									message: `${name} is using your microphone.`,
+									detail: 'Open Notion AI Meeting Notes when you are ready. The audio bridge combines your microphone with call audio; recording will not start automatically.',
+									buttons: ['Open Meeting Notes', 'Not now'],
+									defaultId: 0,
+									cancelId: 1,
+									noLink: true,
+								})
+								.then(({ response }) => {
+									if (response === 0) openMeetingNotes().catch(() => {});
+								})
+								.catch(() => {});
+						},
+						onMeetingEnded: () => {
+							meetingAudioBridge.stop().catch(() => {});
+						},
+					});
+					meetingDetectionService.start();
 
 					optionsService.setOptionsWindow(optionsWindow);
+					mainWindow.on('closed', () => {
+						meetingDetectionService.dispose();
+						meetingAudioBridge.stop().catch(() => {});
+					});
 
 					updateService.on('update-available', trayService.onUpdateAvailable);
 					updateService.on('update-not-available', trayService.onUpdateNotAvailable);
